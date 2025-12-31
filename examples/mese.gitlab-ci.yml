@@ -1,0 +1,205 @@
+# MESE Service CI/CD Configuration
+# USSD session management service
+
+include:
+  - project: 'infrastructure/m-services-ci'
+    file:
+      - 'templates/stages.yml'
+      - 'templates/rails-base.yml'
+      - 'templates/security.yml'
+      - 'templates/build.yml'
+      - 'templates/deploy.yml'
+      - 'templates/quality-metrics.yml'
+      - 'templates/market-matrix.yml'
+
+variables:
+  RUBY_VERSION: "3.2.2"
+  QUALITY_THRESHOLD: "75"
+  SERVICE_NAME: "mese"
+
+# Unit tests
+rspec:
+  extends: [.rails_base, .rails_test_services]
+  stage: test
+  script:
+    - bundle exec rails db:create db:schema:load
+    - bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml
+  artifacts:
+    when: always
+    paths:
+      - coverage/
+      - rspec.xml
+    reports:
+      junit: rspec.xml
+
+# Session state machine tests
+session_tests:
+  extends: [.rails_base, .rails_test_services]
+  stage: test
+  script:
+    - bundle exec rspec spec/models/ussd_session_spec.rb --format documentation
+    - bundle exec rspec spec/services/session_state_machine_spec.rb --format documentation
+    - bundle exec rspec spec/services/hop_tracker_spec.rb --format documentation
+
+# USSD page template tests
+template_tests:
+  extends: [.rails_base]
+  stage: test
+  script:
+    - bundle exec rspec spec/services/ussd_page_renderer_spec.rb --format documentation
+    - bundle exec rspec spec/models/ussd_page_spec.rb --format documentation
+
+# Provider payload tests
+provider_payload_tests:
+  extends: [.rails_base]
+  stage: test
+  script:
+    - |
+      echo "Testing provider-specific USSD payload handling..."
+      bundle exec rspec spec/adapters/ussd_providers/ --format documentation
+
+# MoMo action integration tests
+momo_action_tests:
+  extends: [.rails_base, .rails_test_services]
+  stage: test
+  script:
+    - bundle exec rspec spec/actions/momoep_validate_action_spec.rb --format documentation
+    - bundle exec rspec spec/actions/momoep_payment_action_spec.rb --format documentation
+
+# Linting
+rubocop:
+  extends: .rubocop
+
+# Security scanning
+brakeman:
+  extends: .brakeman
+
+bundler_audit:
+  extends: .bundler_audit
+
+# Docker build
+docker_build:
+  extends: .kaniko_build
+
+# Deploy to staging
+deploy_staging:
+  extends: .deploy_staging
+  variables:
+    KUBE_NAMESPACE: "mese-staging"
+
+# Deploy to production (per market)
+deploy_production:
+  extends: [.deploy_production, .all_markets]
+  variables:
+    KUBE_NAMESPACE: "mese-production"
+
+# USSD flow integration test
+ussd_flow_integration:
+  extends: .mservices_integration
+  stage: integration
+  script:
+    - |
+      echo "Testing USSD flow via MESE..."
+
+      # Simulate USSD session initiation
+      SESSION_RESPONSE=$(curl -s -X POST "${MESE_URL}/ussd/callback" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "sessionId": "test_session_'$(date +%s)'",
+          "serviceCode": "*123#",
+          "phoneNumber": "'${TEST_PHONE_NUMBER}'",
+          "text": ""
+        }')
+
+      echo "Session response: ${SESSION_RESPONSE}"
+
+      if echo "${SESSION_RESPONSE}" | grep -q "CON\|END"; then
+        echo "✓ USSD session initiation passed"
+      else
+        echo "✗ USSD session initiation failed"
+        exit 1
+      fi
+  needs:
+    - deploy_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Solarium payment flow via MESE
+solarium_ussd_payment:
+  extends: .mservices_integration
+  stage: integration
+  script:
+    - |
+      echo "Testing Solarium USSD payment flow..."
+      SESSION_ID="test_solarium_$(date +%s)"
+
+      # Step 1: Start session
+      STEP1=$(curl -s -X POST "${MESE_URL}/ussd/callback" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "sessionId": "'${SESSION_ID}'",
+          "serviceCode": "*123#",
+          "phoneNumber": "'${TEST_PHONE_NUMBER}'",
+          "text": ""
+        }')
+      echo "Step 1: ${STEP1}"
+
+      # Step 2: Select payment option
+      STEP2=$(curl -s -X POST "${MESE_URL}/ussd/callback" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "sessionId": "'${SESSION_ID}'",
+          "serviceCode": "*123#",
+          "phoneNumber": "'${TEST_PHONE_NUMBER}'",
+          "text": "1"
+        }')
+      echo "Step 2: ${STEP2}"
+
+      # Step 3: Enter reference
+      STEP3=$(curl -s -X POST "${MESE_URL}/ussd/callback" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "sessionId": "'${SESSION_ID}'",
+          "serviceCode": "*123#",
+          "phoneNumber": "'${TEST_PHONE_NUMBER}'",
+          "text": "1*TEST123"
+        }')
+      echo "Step 3: ${STEP3}"
+
+      echo "✓ Solarium USSD flow test completed"
+  needs:
+    - deploy_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Per-market USSD test
+market_ussd_test:
+  extends: [.mservices_integration, .all_markets]
+  stage: e2e
+  script:
+    - |
+      echo "Testing USSD flow for market: ${MARKET_CODE}"
+
+      # Run market-specific USSD tests
+      bundle exec rspec spec/e2e/ussd_flow_spec.rb \
+        --tag market:${MARKET_CODE} \
+        --format documentation
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+      when: manual
+
+# Quality gate
+quality_gate:
+  extends: .quality_score
+  needs:
+    - rspec
+    - brakeman
+    - bundler_audit
+
+# Release report
+release_report:
+  extends: .release_report
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'

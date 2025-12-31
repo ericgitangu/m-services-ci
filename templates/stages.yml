@@ -1,0 +1,53 @@
+# M-Services CI/CD Pipeline Stages
+# Shared stage definitions for all m-services (moto, mega, momoep, m2m, mese)
+# Include this file in your .gitlab-ci.yml:
+#   include:
+#     - project: 'infrastructure/m-services-ci'
+#       file: 'templates/stages.yml'
+
+stages:
+  - test              # Unit tests, linting, type checking
+  - code_quality      # Static analysis, code coverage
+  - security          # Vulnerability scanning (brakeman, bundler-audit)
+  - build             # Docker image creation
+  - deploy            # Helm deployment to K8s
+  - integration       # Cross-service integration tests
+  - e2e               # End-to-end testing
+  - quality_metrics   # Release quality scoring
+
+# Default variables for all jobs
+variables:
+  RUBY_VERSION: "3.2.2"
+  RAILS_ENV: "test"
+  POSTGRES_DB: "${CI_PROJECT_NAME}_test"
+  POSTGRES_USER: "postgres"
+  POSTGRES_PASSWORD: "postgres"
+  POSTGRES_HOST_AUTH_METHOD: "trust"
+  REDIS_URL: "redis://redis:6379/0"
+  COVERAGE_DIR: "coverage"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+
+# Cache configuration for Ruby gems
+.cache_gems: &cache_gems
+  key:
+    files:
+      - Gemfile.lock
+  paths:
+    - vendor/ruby
+  policy: pull-push
+
+# Default tags for runners
+.default_tags:
+  tags:
+    - docker
+    - k8s
+
+# Workflow rules - when to run pipelines
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'

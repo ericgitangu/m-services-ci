@@ -1,0 +1,132 @@
+# M-Services CI/CD - Security Scanning
+# Vulnerability scanning for Ruby on Rails m-services
+
+.security_base:
+  stage: security
+  tags:
+    - docker
+    - k8s
+  allow_failure: true
+
+# Brakeman - Static Analysis Security Testing (SAST)
+.brakeman:
+  extends: .security_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  before_script:
+    - gem install brakeman
+  script:
+    - brakeman -o brakeman-output.json -o brakeman-output.html --no-pager
+  artifacts:
+    when: always
+    paths:
+      - brakeman-output.json
+      - brakeman-output.html
+    reports:
+      sast: brakeman-output.json
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# Bundler Audit - Dependency Vulnerability Check
+.bundler_audit:
+  extends: .security_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  before_script:
+    - gem install bundler-audit
+    - bundle-audit update
+  script:
+    - bundle-audit check --format json > bundler-audit.json || true
+    - bundle-audit check
+  artifacts:
+    when: always
+    paths:
+      - bundler-audit.json
+    reports:
+      dependency_scanning: bundler-audit.json
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# Ruby-specific CVE scanning
+.ruby_advisory_db:
+  extends: .security_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  before_script:
+    - gem install ruby_audit
+  script:
+    - ruby-audit check
+  allow_failure: true
+
+# Secret detection
+.secret_detection:
+  extends: .security_base
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  script:
+    - gitleaks detect --source . --report-path gitleaks-report.json
+  artifacts:
+    when: always
+    paths:
+      - gitleaks-report.json
+    reports:
+      secret_detection: gitleaks-report.json
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# Container image scanning (run after build stage)
+.container_scan:
+  extends: .security_base
+  stage: security
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - trivy image --exit-code 0 --severity HIGH,CRITICAL --format json -o trivy-report.json ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}
+    - trivy image --exit-code 1 --severity CRITICAL ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}
+  artifacts:
+    when: always
+    paths:
+      - trivy-report.json
+  needs:
+    - docker_build
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# Security gate - blocks pipeline on critical vulnerabilities
+.security_gate:
+  extends: .security_base
+  stage: security
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  script:
+    - |
+      echo "Checking security scan results..."
+      CRITICAL_COUNT=0
+
+      if [ -f brakeman-output.json ]; then
+        BRAKEMAN_CRITICAL=$(cat brakeman-output.json | jq '.warnings | map(select(.confidence == "High")) | length')
+        echo "Brakeman high-confidence warnings: $BRAKEMAN_CRITICAL"
+        CRITICAL_COUNT=$((CRITICAL_COUNT + BRAKEMAN_CRITICAL))
+      fi
+
+      if [ -f bundler-audit.json ]; then
+        AUDIT_CRITICAL=$(cat bundler-audit.json | jq '.results | map(select(.criticality == "high" or .criticality == "critical")) | length')
+        echo "Bundler-audit critical vulnerabilities: $AUDIT_CRITICAL"
+        CRITICAL_COUNT=$((CRITICAL_COUNT + AUDIT_CRITICAL))
+      fi
+
+      echo "Total critical issues: $CRITICAL_COUNT"
+      if [ $CRITICAL_COUNT -gt 0 ]; then
+        echo "SECURITY GATE FAILED: $CRITICAL_COUNT critical issues found"
+        exit 1
+      fi
+      echo "Security gate passed"
+  needs:
+    - job: brakeman
+      optional: true
+    - job: bundler_audit
+      optional: true
+  allow_failure: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'

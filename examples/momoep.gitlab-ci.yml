@@ -1,0 +1,229 @@
+# MoMoEP Service CI/CD Configuration
+# Mobile Money Endpoint Processing service
+
+include:
+  - project: 'infrastructure/m-services-ci'
+    file:
+      - 'templates/stages.yml'
+      - 'templates/rails-base.yml'
+      - 'templates/security.yml'
+      - 'templates/build.yml'
+      - 'templates/deploy.yml'
+      - 'templates/quality-metrics.yml'
+      - 'templates/market-matrix.yml'
+
+variables:
+  RUBY_VERSION: "3.2.2"
+  QUALITY_THRESHOLD: "85"  # Higher threshold for payment service
+  SERVICE_NAME: "momoep"
+
+# Unit tests
+rspec:
+  extends: [.rails_base, .rails_test_services]
+  stage: test
+  script:
+    - bundle exec rails db:create db:schema:load
+    - bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml
+  artifacts:
+    when: always
+    paths:
+      - coverage/
+      - rspec.xml
+    reports:
+      junit: rspec.xml
+
+# Payment validation logic tests
+validation_tests:
+  extends: [.rails_base, .rails_test_services]
+  stage: test
+  script:
+    - bundle exec rspec spec/services/payment_validator_spec.rb --format documentation
+    - bundle exec rspec spec/models/payment_transaction_spec.rb --format documentation
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# Provider integration tests (mocked)
+provider_tests:
+  extends: [.rails_base, .rails_test_services]
+  stage: test
+  script:
+    - |
+      echo "Testing provider integrations..."
+      bundle exec rspec spec/services/providers/ --format documentation
+  artifacts:
+    when: always
+    paths:
+      - spec/reports/
+
+# Idempotency tests (critical for payments)
+idempotency_tests:
+  extends: [.rails_base, .rails_test_services]
+  stage: test
+  script:
+    - bundle exec rspec spec/services/idempotency_service_spec.rb --format documentation
+    - bundle exec rspec spec/integration/duplicate_payment_spec.rb --format documentation
+
+# Linting
+rubocop:
+  extends: .rubocop
+
+# Security scanning (critical for payment service)
+brakeman:
+  extends: .brakeman
+  allow_failure: false  # Fail pipeline on security issues
+
+bundler_audit:
+  extends: .bundler_audit
+  allow_failure: false
+
+secret_detection:
+  extends: .secret_detection
+  allow_failure: false
+
+# Docker build
+docker_build:
+  extends: .kaniko_build
+
+# Deploy to staging
+deploy_staging:
+  extends: .deploy_staging
+  variables:
+    KUBE_NAMESPACE: "momoep-staging"
+
+# Deploy to production (per market)
+deploy_production:
+  extends: [.deploy_production, .all_markets]
+  variables:
+    KUBE_NAMESPACE: "momoep-production"
+
+# Payment validation integration test
+validation_integration:
+  extends: .mservices_integration
+  stage: integration
+  script:
+    - |
+      echo "Testing MoMo -> Solarium validation flow..."
+
+      # Test validation endpoint
+      VALIDATE_RESPONSE=$(curl -s -X POST "${SOLARIUM_URL}/api/payment/validate" \
+        -H "API-KEY: ${SOLARIUM_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "reference": "TEST_REF_123",
+          "currency": "'${MARKET_CURRENCY}'",
+          "business_account": "solarium",
+          "provider_key": "'${MARKET_PROVIDER}'",
+          "amount_subunit": 10000,
+          "additional_fields": ["customer_name"]
+        }')
+
+      echo "Validation response: ${VALIDATE_RESPONSE}"
+
+      # Check for valid responses (ok, reference_not_found, amount_too_low, amount_too_high)
+      if echo "${VALIDATE_RESPONSE}" | grep -qE '"status":"(ok|reference_not_found)"'; then
+        echo "✓ Validation endpoint working"
+      else
+        echo "✗ Unexpected validation response"
+        exit 1
+      fi
+  needs:
+    - deploy_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Payment confirmation integration test
+confirmation_integration:
+  extends: .mservices_integration
+  stage: integration
+  script:
+    - |
+      echo "Testing MoMo -> Solarium confirmation flow..."
+
+      TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+      PROVIDER_TX="TEST_$(date +%s)"
+
+      CONFIRM_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${SOLARIUM_URL}/api/payment/confirm" \
+        -H "API-KEY: ${SOLARIUM_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "reference": "TEST_REF_123",
+          "amount_subunit": 10000,
+          "currency": "'${MARKET_CURRENCY}'",
+          "sender_phone_number": "254700000000",
+          "provider_tx": "'${PROVIDER_TX}'",
+          "provider_name": "TestProvider",
+          "provider_brand": "TestBrand",
+          "provider_country": "'${MARKET_CODE}'",
+          "provider_humanized": "Test Provider",
+          "provider_key": "'${MARKET_PROVIDER}'",
+          "received_at": "'${TIMESTAMP}'",
+          "momoep_id": "test_'$(date +%s)'",
+          "business_account": "solarium"
+        }')
+
+      echo "Confirmation HTTP status: ${CONFIRM_RESPONSE}"
+
+      # 200 = success, 409 = duplicate (both acceptable)
+      if [ "${CONFIRM_RESPONSE}" = "200" ] || [ "${CONFIRM_RESPONSE}" = "409" ]; then
+        echo "✓ Confirmation endpoint working"
+      else
+        echo "✗ Unexpected confirmation response: ${CONFIRM_RESPONSE}"
+        exit 1
+      fi
+  needs:
+    - deploy_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Per-market payment test
+market_payment_test:
+  extends: [.mservices_integration, .all_markets]
+  stage: e2e
+  script:
+    - |
+      echo "Testing payment flow for market: ${MARKET_CODE}"
+
+      # Set market-specific Solarium URL
+      case ${MARKET_CODE} in
+        UG) SOLARIUM_URL="${SOLARIUM_UG_URL}" ;;
+        BJ) SOLARIUM_URL="${SOLARIUM_BJ_URL}" ;;
+        CI) SOLARIUM_URL="${SOLARIUM_CI_URL}" ;;
+        MZ) SOLARIUM_URL="${SOLARIUM_MZ_URL}" ;;
+        NG) SOLARIUM_URL="${SOLARIUM_NG_URL}" ;;
+        ZM) SOLARIUM_URL="${SOLARIUM_ZM_URL}" ;;
+        KE) SOLARIUM_URL="${SOLARIUM_KE_URL}" ;;
+        RW) SOLARIUM_URL="${SOLARIUM_RW_URL}" ;;
+      esac
+
+      # Run market-specific payment tests
+      bundle exec rspec spec/e2e/payment_flow_spec.rb \
+        --tag market:${MARKET_CODE} \
+        --format documentation
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+      when: manual
+
+# Quality gate (stricter for payment service)
+quality_gate:
+  extends: .quality_score
+  variables:
+    QUALITY_THRESHOLD: "85"
+  needs:
+    - rspec
+    - brakeman
+    - bundler_audit
+    - secret_detection
+
+# Security gate (must pass for payment service)
+security_gate:
+  extends: .security_gate
+  allow_failure: false
+
+# Release report
+release_report:
+  extends: .release_report
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'

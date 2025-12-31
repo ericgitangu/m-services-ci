@@ -1,0 +1,201 @@
+# M2M Service CI/CD Configuration
+# Machine-to-machine device communication service
+
+include:
+  - project: 'infrastructure/m-services-ci'
+    file:
+      - 'templates/stages.yml'
+      - 'templates/rails-base.yml'
+      - 'templates/security.yml'
+      - 'templates/build.yml'
+      - 'templates/deploy.yml'
+      - 'templates/quality-metrics.yml'
+      - 'templates/market-matrix.yml'
+
+variables:
+  RUBY_VERSION: "3.2.2"
+  QUALITY_THRESHOLD: "75"
+  SERVICE_NAME: "m2m"
+  # M2M specific infrastructure
+  MONGODB_VERSION: "6.0"
+  KAFKA_ENABLED: "true"
+
+# Additional services for M2M
+.m2m_services:
+  services:
+    - name: postgres:15-alpine
+      alias: postgres
+    - name: redis:7-alpine
+      alias: redis
+    - name: mongo:6.0
+      alias: mongodb
+    - name: bitnami/kafka:3.5
+      alias: kafka
+
+# Unit tests
+rspec:
+  extends: [.rails_base, .m2m_services]
+  stage: test
+  variables:
+    MONGODB_URL: "mongodb://mongodb:27017/m2m_test"
+    KAFKA_BROKERS: "kafka:9092"
+  script:
+    - bundle exec rails db:create db:schema:load
+    - bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml
+  artifacts:
+    when: always
+    paths:
+      - coverage/
+      - rspec.xml
+    reports:
+      junit: rspec.xml
+
+# Device log parser tests
+log_parser_tests:
+  extends: [.rails_base]
+  stage: test
+  script:
+    - bundle exec rspec spec/lib/magic_box_request_parser_spec.rb --format documentation
+    - bundle exec rspec spec/models/system_log_spec.rb --format documentation
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# Command queue tests
+command_queue_tests:
+  extends: [.rails_base, .m2m_services]
+  stage: test
+  script:
+    - bundle exec rspec spec/models/controller_command_spec.rb --format documentation
+    - bundle exec rspec spec/services/command_processor_spec.rb --format documentation
+
+# Linting
+rubocop:
+  extends: .rubocop
+
+# Security scanning
+brakeman:
+  extends: .brakeman
+
+bundler_audit:
+  extends: .bundler_audit
+
+# Docker build
+docker_build:
+  extends: .kaniko_build
+
+# Deploy to staging
+deploy_staging:
+  extends: .deploy_staging
+  variables:
+    KUBE_NAMESPACE: "m2m-staging"
+
+# Deploy to production (per market)
+deploy_production:
+  extends: [.deploy_production, .all_markets]
+  variables:
+    KUBE_NAMESPACE: "m2m-production"
+
+# M2M API integration tests
+m2m_api_integration:
+  extends: .mservices_integration
+  stage: integration
+  script:
+    - |
+      echo "Testing M2M command API..."
+
+      # Test command creation (unlock_token)
+      COMMAND_RESPONSE=$(curl -s -X POST "${M2M_URL}/v1/commands" \
+        -H "X-API-Key: ${M2M_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "identifier": {
+            "kind": "serial",
+            "value": "TEST_SERIAL_123"
+          },
+          "callback_url": "https://staging.solarium.example.com/callbacks/m2m",
+          "command": {
+            "name": "unlock_token",
+            "details": {
+              "unlock_code": "1234567890"
+            }
+          }
+        }')
+
+      echo "Command response: ${COMMAND_RESPONSE}"
+
+      if echo "${COMMAND_RESPONSE}" | grep -q '"status":"waiting"'; then
+        echo "✓ Command creation passed"
+      else
+        echo "✗ Command creation failed"
+        exit 1
+      fi
+
+      # Test health check
+      HEALTH=$(curl -s "${M2M_URL}/v1/ping")
+      if [ "${HEALTH}" = "pong" ]; then
+        echo "✓ Health check passed"
+      else
+        echo "✗ Health check failed"
+        exit 1
+      fi
+  needs:
+    - deploy_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Device log ingestion test
+log_ingestion_test:
+  extends: .mservices_integration
+  stage: integration
+  script:
+    - |
+      echo "Testing device log ingestion..."
+
+      # Simulate device log POST (basic auth)
+      LOG_RESPONSE=$(curl -s -X POST "${M2M_URL}/v1/log" \
+        -u "${DEVICE_USER}:${DEVICE_PASS}" \
+        -H "Content-Type: text/plain" \
+        -d 'TEST_LOG_PAYLOAD_12345')
+
+      echo "Log response: ${LOG_RESPONSE}"
+
+      # Response should contain TIME directive
+      if echo "${LOG_RESPONSE}" | grep -q "TIME:"; then
+        echo "✓ Log ingestion passed"
+      else
+        echo "✗ Log ingestion failed (no TIME directive)"
+        exit 1
+      fi
+  needs:
+    - deploy_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Kafka integration test
+kafka_integration_test:
+  extends: [.rails_base, .m2m_services]
+  stage: integration
+  script:
+    - |
+      echo "Testing Kafka publishing..."
+      bundle exec rspec spec/integration/kafka_publisher_spec.rb --format documentation
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Quality gate
+quality_gate:
+  extends: .quality_score
+  needs:
+    - rspec
+    - brakeman
+    - bundler_audit
+
+# Release report
+release_report:
+  extends: .release_report
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'

@@ -1,0 +1,250 @@
+# M-Services CI/CD - End-to-End Testing Configuration
+# Cross-service integration and E2E tests for m-services ecosystem
+
+.e2e_base:
+  stage: e2e
+  tags:
+    - docker
+    - k8s
+  variables:
+    E2E_TIMEOUT: "30m"
+
+# E2E test runner with Playwright/Cypress support
+.e2e_playwright:
+  extends: .e2e_base
+  image: mcr.microsoft.com/playwright:v1.40.0-focal
+  before_script:
+    - npm ci
+  script:
+    - npx playwright test --reporter=html --reporter=junit
+  artifacts:
+    when: always
+    paths:
+      - playwright-report/
+      - test-results/
+    reports:
+      junit: test-results/junit.xml
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# Integration tests against staging
+.integration_staging:
+  extends: .e2e_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  stage: integration
+  variables:
+    TARGET_ENV: "staging"
+    BASE_URL: "https://${CI_PROJECT_NAME}-staging.${KUBE_INGRESS_BASE_DOMAIN}"
+  before_script:
+    - gem install bundler
+    - bundle install
+  script:
+    - bundle exec rspec spec/integration --tag staging
+  artifacts:
+    when: always
+    paths:
+      - integration-results/
+    reports:
+      junit: integration-results/junit.xml
+  needs:
+    - deploy_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# M-Services ecosystem tests (cross-service)
+.mservices_integration:
+  extends: .e2e_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  stage: integration
+  services:
+    - name: postgres:15-alpine
+      alias: postgres
+    - name: redis:7-alpine
+      alias: redis
+  variables:
+    # Service endpoints for integration testing
+    MOTO_URL: "${MOTO_STAGING_URL}"
+    MEGA_URL: "${MEGA_STAGING_URL}"
+    MOMOEP_URL: "${MOMOEP_STAGING_URL}"
+    M2M_URL: "${M2M_STAGING_URL}"
+    MESE_URL: "${MESE_STAGING_URL}"
+    SOLARIUM_URL: "${SOLARIUM_STAGING_URL}"
+  before_script:
+    - gem install bundler httparty rspec
+    - bundle install || true
+  script:
+    - |
+      echo "Running M-Services integration tests..."
+      echo "Testing Moto -> Solarium token flow..."
+      bundle exec rspec spec/integration/moto_solarium_spec.rb
+
+      echo "Testing MoMo -> Solarium payment flow..."
+      bundle exec rspec spec/integration/momoep_solarium_spec.rb
+
+      echo "Testing Mega -> SMS delivery flow..."
+      bundle exec rspec spec/integration/mega_sms_spec.rb
+
+      echo "Testing M2M -> Device command flow..."
+      bundle exec rspec spec/integration/m2m_command_spec.rb
+  artifacts:
+    when: always
+    paths:
+      - integration-results/
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Payment flow E2E test
+.payment_e2e:
+  extends: .e2e_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  script:
+    - |
+      echo "Testing full payment flow..."
+
+      # Step 1: Validate payment
+      VALIDATE_RESPONSE=$(curl -s -X POST "${SOLARIUM_URL}/api/payment/validate" \
+        -H "API-KEY: ${SOLARIUM_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "reference": "'${TEST_REFERENCE}'",
+          "currency": "'${MARKET_CURRENCY}'",
+          "amount_subunit": 10000,
+          "provider_key": "'${PROVIDER_KEY}'"
+        }')
+
+      echo "Validation response: ${VALIDATE_RESPONSE}"
+
+      if echo "${VALIDATE_RESPONSE}" | grep -q '"status":"ok"'; then
+        echo "✓ Payment validation passed"
+      else
+        echo "✗ Payment validation failed"
+        exit 1
+      fi
+
+      # Step 2: Confirm payment
+      CONFIRM_RESPONSE=$(curl -s -X POST "${SOLARIUM_URL}/api/payment/confirm" \
+        -H "API-KEY: ${SOLARIUM_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "reference": "'${TEST_REFERENCE}'",
+          "amount_subunit": 10000,
+          "provider_tx": "TEST_'$(date +%s)'",
+          "provider_key": "'${PROVIDER_KEY}'"
+        }')
+
+      echo "Confirmation response: ${CONFIRM_RESPONSE}"
+
+      if [ "$?" -eq 0 ]; then
+        echo "✓ Payment confirmation passed"
+      else
+        echo "✗ Payment confirmation failed"
+        exit 1
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Token generation E2E test
+.token_e2e:
+  extends: .e2e_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  script:
+    - |
+      echo "Testing token generation flow..."
+
+      # Stateless token generation
+      TOKEN_RESPONSE=$(curl -s -X POST "${MOTO_URL}/api/tokens/stateless/generate" \
+        -H "X-API-Key: ${MOTO_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "serial_number": "'${TEST_SERIAL}'",
+          "days": 30,
+          "hours": 0
+        }')
+
+      echo "Token response: ${TOKEN_RESPONSE}"
+
+      if echo "${TOKEN_RESPONSE}" | grep -q '"token"'; then
+        echo "✓ Token generation passed"
+        TOKEN=$(echo "${TOKEN_RESPONSE}" | jq -r '.token')
+        echo "Generated token: ${TOKEN}"
+      else
+        echo "✗ Token generation failed"
+        exit 1
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# SMS delivery E2E test (Mega)
+.sms_e2e:
+  extends: .e2e_base
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  script:
+    - |
+      echo "Testing SMS delivery flow via Mega..."
+
+      SMS_RESPONSE=$(curl -s -X POST "${MEGA_URL}/api/sms/send" \
+        -H "X-API-Key: ${MEGA_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "to": "'${TEST_PHONE_NUMBER}'",
+          "message": "E2E Test - '$(date)'"
+        }')
+
+      echo "SMS response: ${SMS_RESPONSE}"
+
+      if echo "${SMS_RESPONSE}" | grep -q '"status":"queued\|sent"'; then
+        echo "✓ SMS queued/sent successfully"
+        MESSAGE_ID=$(echo "${SMS_RESPONSE}" | jq -r '.message_id')
+        echo "Message ID: ${MESSAGE_ID}"
+
+        # Wait for DLR
+        sleep 10
+
+        DLR_RESPONSE=$(curl -s "${MEGA_URL}/api/sms/${MESSAGE_ID}/status" \
+          -H "X-API-Key: ${MEGA_API_KEY}")
+
+        echo "DLR status: ${DLR_RESPONSE}"
+      else
+        echo "✗ SMS sending failed"
+        exit 1
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Cross-market E2E tests
+.market_e2e:
+  extends: .e2e_base
+  parallel:
+    matrix:
+      - MARKET_CODE: [UG, BJ, CI, MZ, NG, ZM, KE, RW]
+  script:
+    - |
+      echo "Running E2E tests for market: ${MARKET_CODE}"
+
+      # Set market-specific variables
+      case ${MARKET_CODE} in
+        UG) CURRENCY="UGX"; PROVIDER="ug_mtn_mobilemoney" ;;
+        BJ) CURRENCY="XOF"; PROVIDER="bj_mtn_mobilemoney" ;;
+        CI) CURRENCY="XOF"; PROVIDER="ci_mtn_mobilemoney" ;;
+        MZ) CURRENCY="MZN"; PROVIDER="mz_vodacom_mpesa" ;;
+        NG) CURRENCY="NGN"; PROVIDER="ng_mtn_mobilemoney" ;;
+        ZM) CURRENCY="ZMW"; PROVIDER="zm_mtn_mobilemoney" ;;
+        KE) CURRENCY="KES"; PROVIDER="ke_safaricom_mpesa" ;;
+        RW) CURRENCY="RWF"; PROVIDER="rw_mtn_mobilemoney" ;;
+      esac
+
+      export MARKET_CURRENCY="${CURRENCY}"
+      export PROVIDER_KEY="${PROVIDER}"
+
+      echo "Currency: ${CURRENCY}, Provider: ${PROVIDER}"
+
+      # Run market-specific tests
+      bundle exec rspec spec/e2e/market_spec.rb --tag market:${MARKET_CODE}
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+      when: manual

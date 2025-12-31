@@ -1,0 +1,97 @@
+# M-Services CI/CD - Rails Base Configuration
+# Common Ruby on Rails setup for all m-services (moto, mega, momoep, m2m, mese)
+
+.rails_base:
+  image: ruby:${RUBY_VERSION:-3.2.2}
+  before_script:
+    - gem install bundler -v '~> 2.4'
+    - bundle config set --local path 'vendor/ruby'
+    - bundle config set --local deployment 'true'
+    - bundle install --jobs $(nproc)
+  cache:
+    <<: *cache_gems
+  tags:
+    - docker
+    - k8s
+
+.rails_test_services:
+  services:
+    - name: postgres:15-alpine
+      alias: postgres
+    - name: redis:7-alpine
+      alias: redis
+  variables:
+    POSTGRES_DB: "${CI_PROJECT_NAME}_test"
+    POSTGRES_USER: "postgres"
+    POSTGRES_PASSWORD: "postgres"
+    POSTGRES_HOST_AUTH_METHOD: "trust"
+    DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/${CI_PROJECT_NAME}_test"
+    REDIS_URL: "redis://redis:6379/0"
+
+# RSpec test job template
+.rspec:
+  extends:
+    - .rails_base
+    - .rails_test_services
+  stage: test
+  script:
+    - bundle exec rails db:create db:schema:load
+    - bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml
+  artifacts:
+    when: always
+    paths:
+      - coverage/
+      - rspec.xml
+    reports:
+      junit: rspec.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage/coverage.xml
+  coverage: '/\(\d+.\d+\%\) covered/'
+
+# RuboCop linting job template
+.rubocop:
+  extends: .rails_base
+  stage: test
+  script:
+    - bundle exec rubocop --format json --out rubocop.json || true
+    - bundle exec rubocop --format progress
+  artifacts:
+    when: always
+    paths:
+      - rubocop.json
+    reports:
+      codequality: rubocop.json
+  allow_failure: true
+
+# Rails console check (ensure app boots)
+.rails_boot_check:
+  extends:
+    - .rails_base
+    - .rails_test_services
+  stage: test
+  script:
+    - bundle exec rails runner "puts 'Rails boot successful'"
+  timeout: 5 minutes
+
+# Database migration check
+.migration_check:
+  extends:
+    - .rails_base
+    - .rails_test_services
+  stage: test
+  script:
+    - bundle exec rails db:create
+    - bundle exec rails db:migrate
+    - bundle exec rails db:migrate:status
+  allow_failure: false
+
+# Zeitwerk eager load check (Rails 6+)
+.eager_load_check:
+  extends:
+    - .rails_base
+    - .rails_test_services
+  stage: test
+  script:
+    - bundle exec rails zeitwerk:check
+  allow_failure: true

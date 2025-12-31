@@ -1,0 +1,291 @@
+# M-Services CI/CD - Quality Metrics Collection
+# Release quality scoring and DORA metrics for m-services
+
+variables:
+  QUALITY_THRESHOLD: "75"
+  METRICS_API_URL: "${METRICS_API_URL}"
+
+.quality_base:
+  stage: quality_metrics
+  tags:
+    - docker
+    - k8s
+  image: ruby:${RUBY_VERSION:-3.2.2}
+
+# Release quality score calculation
+# Formula: Score = 100 - (Fatal × 15) - (Error × 3) - (Warn × 0.5) - (BugEscapes × 5) + Bonus
+.quality_score:
+  extends: .quality_base
+  script:
+    - |
+      echo "Calculating release quality score..."
+
+      # Initialize counters
+      FATAL_COUNT=0
+      ERROR_COUNT=0
+      WARN_COUNT=0
+      BUG_ESCAPES=0
+      BONUS=0
+
+      # Parse test results
+      if [ -f rspec.xml ]; then
+        FAILURES=$(grep -c 'failure' rspec.xml || echo "0")
+        ERROR_COUNT=$((ERROR_COUNT + FAILURES))
+      fi
+
+      # Parse security scan results
+      if [ -f brakeman-output.json ]; then
+        HIGH_WARNINGS=$(cat brakeman-output.json | jq '.warnings | map(select(.confidence == "High")) | length' || echo "0")
+        FATAL_COUNT=$((FATAL_COUNT + HIGH_WARNINGS))
+
+        MEDIUM_WARNINGS=$(cat brakeman-output.json | jq '.warnings | map(select(.confidence == "Medium")) | length' || echo "0")
+        ERROR_COUNT=$((ERROR_COUNT + MEDIUM_WARNINGS))
+
+        LOW_WARNINGS=$(cat brakeman-output.json | jq '.warnings | map(select(.confidence == "Low" or .confidence == "Weak")) | length' || echo "0")
+        WARN_COUNT=$((WARN_COUNT + LOW_WARNINGS))
+      fi
+
+      # Parse code coverage
+      if [ -f coverage/.last_run.json ]; then
+        COVERAGE=$(cat coverage/.last_run.json | jq '.result.line' || echo "0")
+        if [ $(echo "$COVERAGE > 90" | bc) -eq 1 ]; then
+          BONUS=$((BONUS + 5))
+          echo "Coverage bonus: +5 (${COVERAGE}%)"
+        elif [ $(echo "$COVERAGE > 80" | bc) -eq 1 ]; then
+          BONUS=$((BONUS + 3))
+          echo "Coverage bonus: +3 (${COVERAGE}%)"
+        fi
+      fi
+
+      # Calculate score
+      SCORE=$(echo "100 - (${FATAL_COUNT} * 15) - (${ERROR_COUNT} * 3) - (${WARN_COUNT} * 0.5) - (${BUG_ESCAPES} * 5) + ${BONUS}" | bc)
+
+      # Determine grade
+      if [ $(echo "$SCORE >= 90" | bc) -eq 1 ]; then
+        GRADE="A"
+      elif [ $(echo "$SCORE >= 80" | bc) -eq 1 ]; then
+        GRADE="B"
+      elif [ $(echo "$SCORE >= 70" | bc) -eq 1 ]; then
+        GRADE="C"
+      elif [ $(echo "$SCORE >= 60" | bc) -eq 1 ]; then
+        GRADE="D"
+      else
+        GRADE="F"
+      fi
+
+      echo "============================================"
+      echo "RELEASE QUALITY REPORT"
+      echo "============================================"
+      echo "Project: ${CI_PROJECT_NAME}"
+      echo "Version: ${CI_COMMIT_TAG:-${CI_COMMIT_SHA}}"
+      echo "--------------------------------------------"
+      echo "Fatal issues:     ${FATAL_COUNT} (×15)"
+      echo "Errors:           ${ERROR_COUNT} (×3)"
+      echo "Warnings:         ${WARN_COUNT} (×0.5)"
+      echo "Bug escapes:      ${BUG_ESCAPES} (×5)"
+      echo "Bonus:            +${BONUS}"
+      echo "--------------------------------------------"
+      echo "SCORE: ${SCORE}/100  GRADE: ${GRADE}"
+      echo "============================================"
+
+      # Generate JSON report
+      cat > quality-report.json <<EOF
+      {
+        "project": "${CI_PROJECT_NAME}",
+        "version": "${CI_COMMIT_TAG:-${CI_COMMIT_SHA}}",
+        "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "metrics": {
+          "fatal": ${FATAL_COUNT},
+          "errors": ${ERROR_COUNT},
+          "warnings": ${WARN_COUNT},
+          "bug_escapes": ${BUG_ESCAPES},
+          "bonus": ${BONUS}
+        },
+        "score": ${SCORE},
+        "grade": "${GRADE}",
+        "threshold": ${QUALITY_THRESHOLD},
+        "passed": $([ $(echo "$SCORE >= ${QUALITY_THRESHOLD}" | bc) -eq 1 ] && echo "true" || echo "false")
+      }
+      EOF
+
+      # Quality gate check
+      if [ $(echo "$SCORE < ${QUALITY_THRESHOLD}" | bc) -eq 1 ]; then
+        echo ""
+        echo "⚠️  QUALITY GATE FAILED: Score ${SCORE} is below threshold ${QUALITY_THRESHOLD}"
+        exit 1
+      fi
+
+      echo ""
+      echo "✓ Quality gate passed"
+  artifacts:
+    when: always
+    paths:
+      - quality-report.json
+    reports:
+      metrics: quality-report.json
+  needs:
+    - job: rspec
+      optional: true
+    - job: brakeman
+      optional: true
+    - job: bundler_audit
+      optional: true
+
+# DORA metrics collection
+.dora_metrics:
+  extends: .quality_base
+  script:
+    - |
+      echo "Collecting DORA metrics..."
+
+      # Deployment Frequency (last 30 days)
+      DEPLOY_COUNT=$(git log --since="30 days ago" --oneline --tags | wc -l)
+
+      # Lead Time for Changes (average time from commit to deploy)
+      # This is a simplified calculation
+      LEAD_TIME_HOURS="N/A"
+
+      # Time to Restore Service (MTTR)
+      MTTR_HOURS="N/A"
+
+      # Change Failure Rate
+      # Would need incident tracking integration
+      CFR="N/A"
+
+      cat > dora-metrics.json <<EOF
+      {
+        "project": "${CI_PROJECT_NAME}",
+        "period": "30d",
+        "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "deployment_frequency": ${DEPLOY_COUNT},
+        "lead_time_hours": "${LEAD_TIME_HOURS}",
+        "mttr_hours": "${MTTR_HOURS}",
+        "change_failure_rate": "${CFR}"
+      }
+      EOF
+
+      echo "DORA Metrics (Last 30 days):"
+      echo "  Deployment Frequency: ${DEPLOY_COUNT} deployments"
+      echo "  Lead Time: ${LEAD_TIME_HOURS}"
+      echo "  MTTR: ${MTTR_HOURS}"
+      echo "  Change Failure Rate: ${CFR}"
+  artifacts:
+    when: always
+    paths:
+      - dora-metrics.json
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# Per-market health check
+.market_health:
+  extends: .quality_base
+  parallel:
+    matrix:
+      - MARKET_CODE: [UG, BJ, CI, MZ, NG, ZM, KE, RW]
+  script:
+    - |
+      echo "Checking health for market: ${MARKET_CODE}"
+
+      # Ping market-specific endpoints
+      HEALTH_URL="${SOLARIUM_URL_PREFIX}${MARKET_CODE}${SOLARIUM_URL_SUFFIX}/health"
+
+      HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${HEALTH_URL}" || echo "000")
+
+      if [ "${HTTP_STATUS}" = "200" ]; then
+        STATUS="healthy"
+        echo "✓ Market ${MARKET_CODE}: HEALTHY"
+      else
+        STATUS="unhealthy"
+        echo "✗ Market ${MARKET_CODE}: UNHEALTHY (HTTP ${HTTP_STATUS})"
+      fi
+
+      echo "{\"market\": \"${MARKET_CODE}\", \"status\": \"${STATUS}\", \"http_code\": ${HTTP_STATUS}}" >> market-health.json
+  artifacts:
+    when: always
+    paths:
+      - market-health.json
+  allow_failure: true
+
+# Aggregate quality report for release
+.release_report:
+  extends: .quality_base
+  script:
+    - |
+      gem install erb json
+
+      ruby -rerb -rjson <<'RUBY'
+        quality = JSON.parse(File.read('quality-report.json')) rescue {}
+        dora = JSON.parse(File.read('dora-metrics.json')) rescue {}
+        markets = File.readlines('market-health.json').map { |l| JSON.parse(l) } rescue []
+
+        template = <<~ERB
+          # Release Quality Report
+
+          **Project:** <%= quality['project'] %>
+          **Version:** <%= quality['version'] %>
+          **Generated:** <%= Time.now.utc.strftime('%Y-%m-%d %H:%M:%S UTC') %>
+
+          ## Quality Score
+
+          | Metric | Value |
+          |--------|-------|
+          | Score | <%= quality['score'] %>/100 |
+          | Grade | <%= quality['grade'] %> |
+          | Fatal | <%= quality.dig('metrics', 'fatal') || 0 %> |
+          | Errors | <%= quality.dig('metrics', 'errors') || 0 %> |
+          | Warnings | <%= quality.dig('metrics', 'warnings') || 0 %> |
+
+          ## DORA Metrics (30 days)
+
+          | Metric | Value |
+          |--------|-------|
+          | Deployments | <%= dora['deployment_frequency'] || 'N/A' %> |
+          | Lead Time | <%= dora['lead_time_hours'] || 'N/A' %> |
+          | MTTR | <%= dora['mttr_hours'] || 'N/A' %> |
+
+          ## Market Health
+
+          | Market | Status |
+          |--------|--------|
+          <% markets.each do |m| %>
+          | <%= m['market'] %> | <%= m['status'] %> |
+          <% end %>
+        ERB
+
+        puts ERB.new(template).result(binding)
+      RUBY > release-report.md
+
+      cat release-report.md
+  artifacts:
+    when: always
+    paths:
+      - release-report.md
+  needs:
+    - quality_score
+    - dora_metrics
+    - market_health
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# Push metrics to external dashboard
+.push_metrics:
+  extends: .quality_base
+  script:
+    - |
+      if [ -n "${METRICS_API_URL}" ]; then
+        echo "Pushing metrics to dashboard..."
+
+        curl -X POST "${METRICS_API_URL}/api/metrics" \
+          -H "Authorization: Bearer ${METRICS_API_TOKEN}" \
+          -H "Content-Type: application/json" \
+          -d @quality-report.json
+
+        echo "Metrics pushed successfully"
+      else
+        echo "No metrics API configured, skipping push"
+      fi
+  needs:
+    - quality_score
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  allow_failure: true

@@ -1,0 +1,217 @@
+# M-Services CI/CD - Market Matrix Configuration
+# 8-market deployment matrix for all m-services
+
+# Market definitions
+# Each market has specific configurations for currency, providers, and endpoints
+
+.market_variables:
+  variables:
+    # Uganda
+    UG_CURRENCY: "UGX"
+    UG_PROVIDER: "ug_mtn_mobilemoney"
+    UG_COUNTRY_CODE: "256"
+    UG_TIMEZONE: "Africa/Kampala"
+    UG_STATUS: "production"
+
+    # Benin
+    BJ_CURRENCY: "XOF"
+    BJ_PROVIDER: "bj_mtn_mobilemoney"
+    BJ_COUNTRY_CODE: "229"
+    BJ_TIMEZONE: "Africa/Porto-Novo"
+    BJ_STATUS: "production"
+
+    # Ivory Coast (Côte d'Ivoire)
+    CI_CURRENCY: "XOF"
+    CI_PROVIDER: "ci_mtn_mobilemoney"
+    CI_COUNTRY_CODE: "225"
+    CI_TIMEZONE: "Africa/Abidjan"
+    CI_STATUS: "production"
+
+    # Mozambique
+    MZ_CURRENCY: "MZN"
+    MZ_PROVIDER: "mz_vodacom_mpesa"
+    MZ_COUNTRY_CODE: "258"
+    MZ_TIMEZONE: "Africa/Maputo"
+    MZ_STATUS: "production"
+
+    # Nigeria
+    NG_CURRENCY: "NGN"
+    NG_PROVIDER: "ng_mtn_mobilemoney"
+    NG_COUNTRY_CODE: "234"
+    NG_TIMEZONE: "Africa/Lagos"
+    NG_STATUS: "production"
+
+    # Zambia
+    ZM_CURRENCY: "ZMW"
+    ZM_PROVIDER: "zm_mtn_mobilemoney"
+    ZM_COUNTRY_CODE: "260"
+    ZM_TIMEZONE: "Africa/Lusaka"
+    ZM_STATUS: "production"
+
+    # Kenya (Mobisol)
+    KE_CURRENCY: "KES"
+    KE_PROVIDER: "ke_safaricom_mpesa"
+    KE_COUNTRY_CODE: "254"
+    KE_TIMEZONE: "Africa/Nairobi"
+    KE_STATUS: "production"
+
+    # Rwanda (NEW - Jan 3-5, 2026 launch)
+    RW_CURRENCY: "RWF"
+    RW_PROVIDER: "rw_mtn_mobilemoney"
+    RW_COUNTRY_CODE: "250"
+    RW_TIMEZONE: "Africa/Kigali"
+    RW_STATUS: "launching"
+
+# All markets parallel matrix
+.all_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: UG
+        MARKET_CURRENCY: UGX
+        MARKET_PROVIDER: ug_mtn_mobilemoney
+        MARKET_COUNTRY_CODE: "256"
+      - MARKET_CODE: BJ
+        MARKET_CURRENCY: XOF
+        MARKET_PROVIDER: bj_mtn_mobilemoney
+        MARKET_COUNTRY_CODE: "229"
+      - MARKET_CODE: CI
+        MARKET_CURRENCY: XOF
+        MARKET_PROVIDER: ci_mtn_mobilemoney
+        MARKET_COUNTRY_CODE: "225"
+      - MARKET_CODE: MZ
+        MARKET_CURRENCY: MZN
+        MARKET_PROVIDER: mz_vodacom_mpesa
+        MARKET_COUNTRY_CODE: "258"
+      - MARKET_CODE: NG
+        MARKET_CURRENCY: NGN
+        MARKET_PROVIDER: ng_mtn_mobilemoney
+        MARKET_COUNTRY_CODE: "234"
+      - MARKET_CODE: ZM
+        MARKET_CURRENCY: ZMW
+        MARKET_PROVIDER: zm_mtn_mobilemoney
+        MARKET_COUNTRY_CODE: "260"
+      - MARKET_CODE: KE
+        MARKET_CURRENCY: KES
+        MARKET_PROVIDER: ke_safaricom_mpesa
+        MARKET_COUNTRY_CODE: "254"
+      - MARKET_CODE: RW
+        MARKET_CURRENCY: RWF
+        MARKET_PROVIDER: rw_mtn_mobilemoney
+        MARKET_COUNTRY_CODE: "250"
+
+# Production markets only (excluding new launches)
+.production_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [UG, BJ, CI, MZ, NG, ZM, KE]
+
+# Launching markets (for phased rollout)
+.launching_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [RW]
+
+# East Africa markets
+.east_africa_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [UG, KE, RW]
+
+# West Africa markets
+.west_africa_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [BJ, CI, NG]
+
+# Southern Africa markets
+.southern_africa_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [MZ, ZM]
+
+# XOF currency markets (CFA Franc)
+.xof_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [BJ, CI]
+
+# MTN provider markets
+.mtn_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [UG, BJ, CI, NG, ZM, RW]
+
+# M-Pesa provider markets
+.mpesa_markets:
+  parallel:
+    matrix:
+      - MARKET_CODE: [KE, MZ]
+
+# Market-specific deployment rules
+.market_deploy_rules:
+  rules:
+    # Rwanda special handling during launch
+    - if: '$MARKET_CODE == "RW" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+    # Production markets - auto deploy on tags
+    - if: '$MARKET_CODE != "RW" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+      when: manual
+    # Staging for all markets
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+
+# Rwanda-specific configuration for Jan 3-5, 2026 launch
+.rwanda_launch:
+  extends: .market_variables
+  variables:
+    MARKET_CODE: "RW"
+    MARKET_CURRENCY: "RWF"
+    MARKET_PROVIDER: "rw_mtn_mobilemoney"
+    MARKET_COUNTRY_CODE: "250"
+    MARKET_TIMEZONE: "Africa/Kigali"
+    LAUNCH_DATE: "2026-01-03"
+    LAUNCH_WINDOW_END: "2026-01-05"
+    FEATURE_FLAGS: "solarium_integration=true,new_payment_flow=true"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+    - if: '$CI_COMMIT_TAG =~ /^v.*-rw$/'  # Tags specifically for Rwanda
+
+# Market health endpoints
+.market_endpoints:
+  variables:
+    # Solarium endpoints per market
+    SOLARIUM_UG_URL: "https://solarium-ug.example.com"
+    SOLARIUM_BJ_URL: "https://solarium-bj.example.com"
+    SOLARIUM_CI_URL: "https://solarium-ci.example.com"
+    SOLARIUM_MZ_URL: "https://solarium-mz.example.com"
+    SOLARIUM_NG_URL: "https://solarium-ng.example.com"
+    SOLARIUM_ZM_URL: "https://solarium-zm.example.com"
+    SOLARIUM_KE_URL: "https://solarium-ke.example.com"
+    SOLARIUM_RW_URL: "https://solarium-rw.example.com"
+
+    # M-services endpoints (shared across markets)
+    MOTO_URL: "https://moto.example.com"
+    MEGA_URL: "https://mega.example.com"
+    MOMOEP_URL: "https://momoep.example.com"
+    M2M_URL: "https://m2m.example.com"
+    MESE_URL: "https://mese.example.com"
+
+# Helper to get market-specific Solarium URL
+.get_market_url:
+  script:
+    - |
+      case ${MARKET_CODE} in
+        UG) SOLARIUM_URL="${SOLARIUM_UG_URL}" ;;
+        BJ) SOLARIUM_URL="${SOLARIUM_BJ_URL}" ;;
+        CI) SOLARIUM_URL="${SOLARIUM_CI_URL}" ;;
+        MZ) SOLARIUM_URL="${SOLARIUM_MZ_URL}" ;;
+        NG) SOLARIUM_URL="${SOLARIUM_NG_URL}" ;;
+        ZM) SOLARIUM_URL="${SOLARIUM_ZM_URL}" ;;
+        KE) SOLARIUM_URL="${SOLARIUM_KE_URL}" ;;
+        RW) SOLARIUM_URL="${SOLARIUM_RW_URL}" ;;
+        *) echo "Unknown market: ${MARKET_CODE}"; exit 1 ;;
+      esac
+      export SOLARIUM_URL
+      echo "Using Solarium URL: ${SOLARIUM_URL}"
